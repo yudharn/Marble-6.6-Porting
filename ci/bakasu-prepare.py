@@ -68,4 +68,14 @@ edit(VERIFY, 'else:\n    if b"v3.0.0-5a3ec414@builtin-new"',
      'elif os.environ["VARIANT"] == "rootless":\n    if b"v3.0.0-5a3ec414@builtin-new"')
 
 shutil.copyfile(repo / "config/kernels/nova.config", repo / "config/kernels/bakasu.config")
+# Custom kernel release. Every place that pins the old name must change together.
+OLD_RELEASE = "6.6.165-4k-marble-r1"
+NEW_RELEASE = "6.6.165-Rebuild-By-Yudharn"
+
+edit("config/kernels/bakasu.config", 'CONFIG_LOCALVERSION="-4k-marble-r1"',
+     'CONFIG_LOCALVERSION="-Rebuild-By-Yudharn"')
+edit("config/upstream-lock.json", f'"kernel_release": "{OLD_RELEASE}"',
+     f'"kernel_release": "{NEW_RELEASE}"')
+edit("ci/marble_kmi.py", f'EXPECTED = "{OLD_RELEASE} ', f'EXPECTED = "{NEW_RELEASE} ')
+
 print("bakasu variant ready")

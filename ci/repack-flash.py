@@ -17,6 +17,9 @@ SLOT = "nova"
 LABEL = "BakaSU SUSFS NoMount"
 COMPONENTS = f"payload/{SLOT}/components.zip"
 LAYOUT = f"payload/{SLOT}/module-layout.json"
+STAGE = "stage/stage.py"
+BASE_RELEASE = "6.6.165-4k-marble-r1"
+LOCK = Path(__file__).resolve().parents[1] / "config/upstream-lock.json"
 
 
 def sha(data):
@@ -73,10 +76,19 @@ def patch_installer(text):
     return text[:start] + fixed + text[end:]
 
 
+def patch_stage(text, release):
+    """The installer on the phone also pins the release name."""
+    old = f'kernel_name(kernel) != "{BASE_RELEASE}"'
+    if text.count(old) != 1:
+        raise SystemExit("stage.py: release check not found once")
+    return text.replace(old, f'kernel_name(kernel) != "{release}"')
+
+
 def main(base_path, image_path, modules_dir, output_path):
+    release = json.loads(LOCK.read_text())["kernel_release"]
     image = Path(image_path).read_bytes()
-    if b"Linux version 6.6.165-4k-marble-r1 " not in image:
-        raise SystemExit("Image release does not match the base ZIP")
+    if f"Linux version {release} ".encode() not in image:
+        raise SystemExit(f"Image release is not {release}")
     modules = {}
     for path in Path(modules_dir).rglob("*.ko"):
         if path.name in modules:
@@ -99,6 +111,7 @@ def main(base_path, image_path, modules_dir, output_path):
             COMPONENTS: components,
             LAYOUT: layout_bytes,
             "profile.json": dump(profile),
+            STAGE: patch_stage(base.read(STAGE).decode(), release).encode(),
             "install.sh": patch_installer(base.read("install.sh").decode()).encode(),
         }
         with zipfile.ZipFile(output_path, "x") as out:
