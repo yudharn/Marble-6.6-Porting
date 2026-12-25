@@ -1,0 +1,109 @@
+name: Marble 6.6 BakaSU SUSFS NoMount
+
+on:
+  workflow_dispatch:
+    inputs:
+      bakasu_ref:
+        description: "BakaSU branch/tag/commit"
+        default: main
+      nomount_ref:
+        description: "NoMount branch/tag/commit"
+        default: master
+
+permissions:
+  contents: read
+
+jobs:
+  kernel:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 345
+    env:
+      VARIANT: bakasu
+      BAKASU_REF: ${{ inputs.bakasu_ref }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      CCACHE_DIR: ${{ github.workspace }}/.ccache
+      CCACHE_COMPILERCHECK: content
+      CCACHE_MAXSIZE: 2G
+      KBUILD_BUILD_USER: build
+      KBUILD_BUILD_HOST: marble
+      LC_ALL: C
+      TZ: UTC
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - name: Prepare runner
+        run: |
+          set -euo pipefail
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup /opt/hostedtoolcache/CodeQL
+          sudo install -m 600 /dev/null "$RUNNER_TEMP/marble.swap"
+          sudo fallocate -l 12G "$RUNNER_TEMP/marble.swap"
+          sudo mkswap "$RUNNER_TEMP/marble.swap"
+          sudo swapon "$RUNNER_TEMP/marble.swap"
+          sudo apt-get update -qq
+          sudo apt-get install -y --no-install-recommends bc bison build-essential ccache cmake flex \
+            gcc-aarch64-linux-gnu kmod libelf-dev libssl-dev libdw-dev liblz4-tool libzstd-dev pahole \
+            zlib1g-dev zstd rsync libncurses-dev jq python3 python3-cryptography openssl
+
+      - name: Add bakasu variant
+        run: python3 ci/bakasu-prepare.py
+
+      - name: Verify DTBO
+        run: |
+          set -euo pipefail
+          src="$RUNNER_TEMP/dtc"
+          git init -q "$src"
+          for url in https://git.kernel.org/pub/scm/utils/dtc/dtc.git https://kernel.googlesource.com/pub/scm/utils/dtc/dtc; do
+            git -C "$src" fetch --depth=1 "$url" refs/tags/v1.7.2:refs/tags/v1.7.2 && break
+          done
+          git -C "$src" checkout --detach v1.7.2
+          test "$(git -C "$src" rev-parse HEAD)" = 2d10aa2afe35527728db30b35ec491ecb6959e5c
+          make -C "$src" -j2 NO_PYTHON=1 NO_YAML=1 dtc
+          /usr/bin/python3 ci/dtbo.py "$src/dtc" "$RUNNER_TEMP/verified-dtbo.img"
+
+      - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ${{ env.CCACHE_DIR }}
+          key: marble66-bakasu-${{ github.run_id }}
+          restore-keys: |
+            marble66-bakasu-
+            marble66-
+
+      - name: Sources
+        run: bash ci/marble-sources.sh
+
+      - name: Build Image and in-tree modules
+        run: |
+          export CCACHE_BASEDIR="$RUNNER_TEMP/marble"
+          python3 -u ci/marble-build.py --kernel
+          python3 -u ci/marble-verify.py --cert-only
+
+      - name: Build external drivers
+        run: |
+          export CCACHE_BASEDIR="$RUNNER_TEMP/marble"
+          python3 -u ci/marble-build.py --external
+
+      - name: Sign and verify modules
+        run: |
+          python3 -u ci/marble-verify.py
+          python3 -B ci/marble_kmi.py "$RUNNER_TEMP/marble/artifacts" --out "$RUNNER_TEMP/kmi.json"
+
+      - name: Build one flashable 5.10 to 6.6 ZIP
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/base.zip"
+          curl -fL --retry 3 -o "$base" https://github.com/yudharn/Builder/releases/download/5.10.270-Melt-Rebase-20260915_2014/Marble-6.6.165-Marble-Universal-Ports-Skyward.1.zip
+          echo "9bf1bce164f19057941ef0d932135873c0e7c43a9ad105e8043e1617bd4643b1  $base" | sha256sum -c -
+          art="$RUNNER_TEMP/marble/artifacts"
+          zip="$RUNNER_TEMP/Marble-5.10-to-6.6-BakaSU-SUSFS-NoMount-${{ github.run_number }}.zip"
+          python3 ci/repack-flash.py "$base" "$art/Image" "$art/modules" "$zip"
+          echo "FLASH_ZIP=$zip" >> "$GITHUB_ENV"
+          cat "$RUNNER_TEMP/marble/root-versions.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      # archive: false keeps the download as the flashable ZIP itself.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.FLASH_ZIP }}
+          archive: false
+          if-no-files-found: error
