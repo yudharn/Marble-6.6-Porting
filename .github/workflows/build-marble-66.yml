@@ -2,6 +2,22 @@ name: Marble 6.6 165 ThinLTO
 
 on:
   workflow_dispatch:
+    inputs:
+      nomount:
+        description: "Pasang NoMount"
+        type: boolean
+        default: true
+      clang:
+        description: "Toolchain: repo (AOSP clang-r510928) atau llvm (github.com/llvm/llvm-project)"
+        type: choice
+        options: [repo, llvm]
+        default: repo
+      llvm_tag:
+        description: "Tag LLVM, contoh llvmorg-20.1.8 (kosong = rilis terbaru; hanya untuk clang llvm)"
+        default: ""
+      nomount_ref:
+        description: "NoMount branch/tag/commit"
+        default: master
   push:
     branches: [marble66-165, marble66-millet-minet]
 
@@ -32,6 +48,11 @@ jobs:
       SOURCE_DATE_EPOCH: '1795089600'
       LC_ALL: C
       TZ: UTC
+      SUSFS: ${{ matrix.variant == 'nova' }}
+      NOMOUNT: ${{ github.event_name != 'workflow_dispatch' || inputs.nomount }}
+      NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      CLANG: ${{ inputs.clang || 'repo' }}
+      LLVM_TAG: ${{ inputs.llvm_tag }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -83,6 +104,9 @@ jobs:
           "$src/dtc" --version | grep -E 'DTC 1\.7\.2([^0-9]|$)'
           /usr/bin/python3 ci/dtbo.py "$src/dtc" "$RUNNER_TEMP/verified-dtbo.img"
 
+      - name: Apply name, NoMount and toolchain options
+        run: python3 ci/bakasu-prepare.py
+
       - name: Restore ccache
         uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
@@ -93,6 +117,8 @@ jobs:
             marble66-${{ runner.os }}-
 
       - name: Restore pinned sources and AOSP Clang
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash ci/marble-sources.sh
 
       - name: Build Image and in-tree modules
@@ -178,6 +204,31 @@ jobs:
             ${{ runner.temp }}/marble/artifacts/certs/signing_key.x509
             ${{ runner.temp }}/marble/artifacts/verified-modules.tsv
             ${{ runner.temp }}/marble/artifacts/SHA256SUMS
+
+      - name: Build one flashable 5.10 to 6.6 ZIP
+        run: |
+          set -euo pipefail
+          base="$RUNNER_TEMP/base.zip"
+          curl -fL --retry 3 -o "$base" https://github.com/yudharn/Builder/releases/download/5.10.270-Melt-Rebase-20260915_2014/Marble-6.6.165-Marble-Universal-Ports-Skyward.1.zip
+          echo "9bf1bce164f19057941ef0d932135873c0e7c43a9ad105e8043e1617bd4643b1  $base" | sha256sum -c -
+          art="$RUNNER_TEMP/marble/artifacts"
+          case "$VARIANT" in nova) name=SukiSU-Nova-SUSFS ;; *) name=Rootless ;; esac
+          if [[ "$NOMOUNT" == true ]]; then name+=-NoMount; fi
+          if [[ "$CLANG" == llvm ]]; then name+=-LLVM; fi
+          export KERNEL_LABEL="${name//-/ }"
+          zip="$RUNNER_TEMP/Marble-5.10-to-6.6-$name-${{ github.run_number }}.zip"
+          python3 ci/repack-flash.py "$base" "$art/Image" "$art/modules" "$zip.tmp"
+          python3 ci/ext4fix.py "$zip.tmp" "$zip"
+          rm "$zip.tmp"
+          echo "FLASH_ZIP=$zip" >> "$GITHUB_ENV"
+          cat "$RUNNER_TEMP/marble/root-versions.txt" >> "$GITHUB_STEP_SUMMARY"
+
+      # archive: false keeps the download as the flashable ZIP itself.
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          path: ${{ env.FLASH_ZIP }}
+          archive: false
+          if-no-files-found: error
 
       - name: Resource usage
         if: always()

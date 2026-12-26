@@ -1,8 +1,36 @@
-name: Marble 6.6 BakaSU SUSFS NoMount
+name: Marble 6.6 BakaSU Nova SUSFS NoMount
 
 on:
   workflow_dispatch:
     inputs:
+      manager_bakasu:
+        description: "Build BakaSU"
+        type: boolean
+        default: true
+      manager_nova:
+        description: "Build SukiSU-Nova (manager yml ori)"
+        type: boolean
+        default: true
+      manager_rootless:
+        description: "Build rootless (tanpa root, tanpa SUSFS)"
+        type: boolean
+        default: true
+      susfs:
+        description: "Pasang SUSFS"
+        type: boolean
+        default: true
+      nomount:
+        description: "Pasang NoMount"
+        type: boolean
+        default: true
+      clang:
+        description: "Toolchain: repo (AOSP clang-r510928) atau llvm (github.com/llvm/llvm-project)"
+        type: choice
+        options: [repo, llvm]
+        default: repo
+      llvm_tag:
+        description: "Tag LLVM, contoh llvmorg-20.1.8 (kosong = rilis terbaru; hanya untuk clang llvm)"
+        default: ""
       bakasu_ref:
         description: "BakaSU branch/tag/commit"
         default: main
@@ -14,13 +42,55 @@ permissions:
   contents: read
 
 jobs:
+  matrix:
+    runs-on: ubuntu-24.04
+    outputs:
+      matrix: ${{ steps.set.outputs.matrix }}
+    steps:
+      - id: set
+        env:
+          BAKASU: ${{ inputs.manager_bakasu }}
+          NOVA: ${{ inputs.manager_nova }}
+          ROOTLESS: ${{ inputs.manager_rootless }}
+          SUSFS: ${{ inputs.susfs }}
+          NOMOUNT: ${{ inputs.nomount }}
+        run: |
+          set -euo pipefail
+          list='[]'
+          add() { # variant name susfs
+            local label=$2 file=$2
+            if [[ $3 == true ]]; then label+=" SUSFS" file+="-SUSFS"; fi
+            if [[ $NOMOUNT == true ]]; then label+=" NoMount" file+="-NoMount"; fi
+            list=$(jq -c --arg v "$1" --arg s "$3" --arg l "$label" --arg f "$file" \
+              '. + [{variant: $v, susfs: $s, label: $l, file: $f}]' <<<"$list")
+          }
+          if [[ $BAKASU == true ]]; then add bakasu BakaSU "$SUSFS"; fi
+          if [[ $NOVA == true ]]; then add nova SukiSU-Nova "$SUSFS"; fi
+          if [[ $ROOTLESS == true ]]; then add rootless Rootless false; fi
+          if [[ $list == '[]' ]]; then
+            echo "::error::Centang minimal satu manager."
+            exit 1
+          fi
+          echo "matrix=$list" >> "$GITHUB_OUTPUT"
+
   kernel:
+    needs: matrix
+    name: ${{ matrix.label }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include: ${{ fromJSON(needs.matrix.outputs.matrix) }}
     runs-on: ubuntu-24.04
     timeout-minutes: 345
     env:
-      VARIANT: bakasu
+      VARIANT: ${{ matrix.variant }}
+      SUSFS: ${{ matrix.susfs }}
+      NOMOUNT: ${{ inputs.nomount }}
+      KERNEL_LABEL: ${{ matrix.label }}
       BAKASU_REF: ${{ inputs.bakasu_ref }}
       NOMOUNT_REF: ${{ inputs.nomount_ref }}
+      CLANG: ${{ inputs.clang || 'repo' }}
+      LLVM_TAG: ${{ inputs.llvm_tag }}
       CCACHE_DIR: ${{ github.workspace }}/.ccache
       CCACHE_COMPILERCHECK: content
       CCACHE_MAXSIZE: 2G
@@ -46,7 +116,7 @@ jobs:
             gcc-aarch64-linux-gnu kmod libelf-dev libssl-dev libdw-dev liblz4-tool libzstd-dev pahole \
             zlib1g-dev zstd rsync libncurses-dev jq python3 python3-cryptography openssl
 
-      - name: Add bakasu variant
+      - name: Apply options
         run: python3 ci/bakasu-prepare.py
 
       - name: Verify DTBO
@@ -65,19 +135,59 @@ jobs:
       - uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ${{ env.CCACHE_DIR }}
-          key: marble66-bakasu-${{ github.run_id }}
+          key: marble66-${{ matrix.variant }}-${{ matrix.susfs }}-${{ env.CLANG }}-${{ github.run_id }}
           restore-keys: |
-            marble66-bakasu-
+            marble66-${{ matrix.variant }}-${{ matrix.susfs }}-${{ env.CLANG }}-
             marble66-
 
       - name: Sources
+        env:
+          GH_TOKEN: ${{ github.token }}
         run: bash ci/marble-sources.sh
 
       - name: Build Image and in-tree modules
         run: |
           export CCACHE_BASEDIR="$RUNNER_TEMP/marble"
           python3 -u ci/marble-build.py --kernel
-          python3 -u ci/marble-verify.py --cert-only
+
+      - name: Check Nova built-in symbols
+        if: env.VARIANT == 'nova'
+        shell: bash
+        run: |
+          set -euo pipefail
+          out="$RUNNER_TEMP/marble/out"
+          wants="CONFIG_KPM=y CONFIG_KSU_MANUAL_HOOK=y"
+          syms="ksu_init ksu_handle_setresuid sukisu_kpm_bridge sukisu_compact_find_symbol __arm64_sys_truncate"
+          if [[ "$SUSFS" == true ]]; then
+            wants+=" CONFIG_KSU_SUSFS=y CONFIG_KSU_SUSFS_INLINE_HOOK=y"
+            syms+=" susfs_init susfs_add_sus_path"
+          fi
+          for want in $wants; do
+            grep -qx "$want" "$out/.config"
+          done
+          test -s "$out/System.map"
+          for sym in $syms; do
+            # ThinLTO may internalize a global and append ".llvm.<hash>".
+            grep -Eq " [TtDdBbRr] ${sym}(\.llvm\.[0-9]+)?\$" "$out/System.map" || {
+              echo "missing Nova symbol: $sym" >&2
+              exit 1
+            }
+            echo "$sym" >> "$RUNNER_TEMP/nova-symbols.txt"
+          done
+          {
+            echo "## Nova built-in symbols"
+            echo '```'
+            grep -E " [TtDdBbRr] (${syms// /|})(\.llvm\.[0-9]+)?\$" "$out/System.map"
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Apply KernelPatch to the Nova Image
+        if: env.VARIANT == 'nova'
+        run: python3 -u ci/marble-kpm.py
+
+      - name: Check Image certificate
+        run: python3 -u ci/marble-verify.py --cert-only
+
 
       - name: Build external drivers
         run: |
@@ -96,7 +206,7 @@ jobs:
           curl -fL --retry 3 -o "$base" https://github.com/yudharn/Builder/releases/download/5.10.270-Melt-Rebase-20260915_2014/Marble-6.6.165-Marble-Universal-Ports-Skyward.1.zip
           echo "9bf1bce164f19057941ef0d932135873c0e7c43a9ad105e8043e1617bd4643b1  $base" | sha256sum -c -
           art="$RUNNER_TEMP/marble/artifacts"
-          zip="$RUNNER_TEMP/Marble-5.10-to-6.6-BakaSU-SUSFS-NoMount-${{ github.run_number }}.zip"
+          zip="$RUNNER_TEMP/Marble-5.10-to-6.6-${{ matrix.file }}${{ env.CLANG == 'llvm' && '-LLVM' || '' }}-${{ github.run_number }}.zip"
           python3 ci/repack-flash.py "$base" "$art/Image" "$art/modules" "$zip.tmp"
           python3 ci/ext4fix.py "$zip.tmp" "$zip"
           rm "$zip.tmp"
