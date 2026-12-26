@@ -97,7 +97,9 @@ jobs:
           echo "9bf1bce164f19057941ef0d932135873c0e7c43a9ad105e8043e1617bd4643b1  $base" | sha256sum -c -
           art="$RUNNER_TEMP/marble/artifacts"
           zip="$RUNNER_TEMP/Marble-5.10-to-6.6-BakaSU-SUSFS-NoMount-${{ github.run_number }}.zip"
-          python3 ci/repack-flash.py "$base" "$art/Image" "$art/modules" "$zip"
+          python3 ci/repack-flash.py "$base" "$art/Image" "$art/modules" "$zip.tmp"
+          python3 ci/ext4fix.py "$zip.tmp" "$zip"
+          rm "$zip.tmp"
           echo "FLASH_ZIP=$zip" >> "$GITHUB_ENV"
           cat "$RUNNER_TEMP/marble/root-versions.txt" >> "$GITHUB_STEP_SUMMARY"
 
