@@ -1,13 +1,26 @@
 #!/usr/bin/env python3
-"""Add the "bakasu" variant to the upstream scripts, in the runner checkout only.
+"""Apply the workflow options to the upstream scripts, in the runner checkout only.
 
+VARIANT is bakasu, nova or rootless. CLANG is repo (default) or llvm. SUSFS and
+NOMOUNT are true/false (rootless
+never gets SUSFS: it has no root manager to drive it).
 Upstream files stay untouched in git, so "Sync fork" keeps working. Every edit
 must match exactly once, otherwise the build stops here.
 """
+import os
 from pathlib import Path
 import shutil
 
 repo = Path(__file__).resolve().parents[1]
+
+variant = os.environ["VARIANT"]
+if variant not in ("bakasu", "nova", "rootless"):
+    raise SystemExit(f"Unknown VARIANT: {variant}")
+susfs = os.environ["SUSFS"] == "true" and variant != "rootless"
+nomount = os.environ["NOMOUNT"] == "true"
+clang = os.environ.get("CLANG") or "repo"
+if clang not in ("repo", "llvm"):
+    raise SystemExit(f"Unknown CLANG: {clang}")
 
 
 def edit(name, old, new):
@@ -18,17 +31,26 @@ def edit(name, old, new):
     path.write_text(text.replace(old, new))
 
 
-SOURCES = r'''bakasu)
+SUSFS_APPLY = r'''    echo "$(nova_lock susfs patch_sha256)  $repo/$(nova_lock susfs patch)" |
+        sha256sum --quiet -c -
+    git -C src apply "$repo/$(nova_lock susfs patch)"
+    test -f src/fs/susfs.c
+'''
+
+BAKASU = r'''bakasu)
     # Full history: BakaSU derives its version code from the commit count.
     git clone -q https://github.com/Baka-SU/BakaSU.git src/BakaSU
     git -C src/BakaSU checkout -q "${BAKASU_REF:-main}"
     test -d src/drivers/kernelsu && test ! -L src/drivers/kernelsu
     mv src/drivers/kernelsu "$root/unused-kernelsu"
     ln -s ../BakaSU/kernel src/drivers/kernelsu
-    echo "$(nova_lock susfs patch_sha256)  $repo/$(nova_lock susfs patch)" |
-        sha256sum --quiet -c -
-    git -C src apply "$repo/$(nova_lock susfs patch)"
-    test -f src/fs/susfs.c
+    if [ "$SUSFS" = true ]; then
+''' + SUSFS_APPLY + r'''    fi
+    echo "BakaSU $(git -C src/BakaSU rev-parse HEAD)" >> "$root/root-versions.txt"
+    ;;
+'''
+
+NOMOUNT = r'''if [ "$NOMOUNT" = true ]; then
     git clone -q https://github.com/maxsteeel/nomount.git src/NoMount
     git -C src/NoMount checkout -q "${NOMOUNT_REF:-master}"
     ln -s ../NoMount/kernel/src src/fs/nomount
@@ -36,19 +58,61 @@ SOURCES = r'''bakasu)
     last=$(grep -n '^endmenu' src/fs/Kconfig | tail -n1 | cut -d: -f1)
     sed -i "$((last - 1))a source \"fs/nomount/Kconfig\"" src/fs/Kconfig
     grep -qx 'source "fs/nomount/Kconfig"' src/fs/Kconfig
-    {
-        echo "BakaSU $(git -C src/BakaSU rev-parse HEAD)"
-        echo "NoMount $(git -C src/NoMount rev-parse HEAD)"
-    } > "$root/root-versions.txt"
-    ;;
+    echo "NoMount $(git -C src/NoMount rev-parse HEAD)" >> "$root/root-versions.txt"
+fi
 '''
 
-edit("ci/marble-sources.sh", "nova)\n    # The Nova", SOURCES + "nova)\n    # The Nova")
-edit("ci/marble-sources.sh", 'bash src/scripts/kconfig/merge_config.sh',
-     'if [ "$VARIANT" = bakasu ]; then\n'
-     '    fragments+=("$repo/config/kernels/bakasu.fragment")\n'
-     'fi\n'
+SOURCES = "ci/marble-sources.sh"
+# Toolchain: the repo's pinned AOSP Clang stays, or an official llvm-project release.
+LLVM = r'''if [ "$CLANG" = llvm ]; then
+    api=https://api.github.com/repos/llvm/llvm-project/releases
+    if [ -n "${LLVM_TAG:-}" ]; then api="$api/tags/$LLVM_TAG"; else api="$api/latest"; fi
+    clang_url=$(curl -fsSL --retry 3 -H "Authorization: Bearer $GH_TOKEN" "$api" |
+        jq -r '[.assets[].browser_download_url | select(endswith("Linux-X64.tar.xz"))][0] // empty')
+    test -n "$clang_url"
+    mkdir -p llvm/release
+    curl -fL --retry 3 -o llvm.tar.xz "$clang_url"
+    tar -xJf llvm.tar.xz -C llvm/release --strip-components=1
+    rm llvm.tar.xz
+    bin="$root/llvm/release/bin"
+    "$bin/clang" --version | tee clang-version.txt
+    echo "Clang $(head -n1 clang-version.txt)" >> "$root/root-versions.txt"
+else
+'''
+edit(SOURCES, "url=$(lock clang url)\n", LLVM + "url=$(lock clang url)\n")
+edit(SOURCES, "grep -F 'r510928' clang-version.txt\n", "grep -F 'r510928' clang-version.txt\nfi\n")
+# Nova: the SUSFS kernel patch becomes optional.
+edit(SOURCES, SUSFS_APPLY + "    ;;\nrootless) ;;",
+     '    if [ "$SUSFS" = true ]; then\n' + SUSFS_APPLY + "    fi\n"
+     '    echo "SukiSU-Nova $(git -C src/Nova rev-parse HEAD)" >> "$root/root-versions.txt"\n'
+     "    ;;\nrootless) ;;")
+edit(SOURCES, 'case "$VARIANT" in\n', ': > "$root/root-versions.txt"\ncase "$VARIANT" in\n')
+edit(SOURCES, "nova)\n    # The Nova", BAKASU + "nova)\n    # The Nova")
+edit(SOURCES, 'git -C src apply "$repo/patches/kernel/marble-millet.patch"',
+     NOMOUNT + 'git -C src apply "$repo/patches/kernel/marble-millet.patch"')
+edit(SOURCES, 'bash src/scripts/kconfig/merge_config.sh',
+     'fragments+=("$repo/config/kernels/options.fragment")\n'
      'bash src/scripts/kconfig/merge_config.sh')
+
+# Config fragment, merged last, built from the ticked options.
+SUSFS_OPTIONS = ("", "_SUS_PATH", "_SUS_MOUNT", "_SUS_KSTAT", "_SPOOF_UNAME", "_ENABLE_LOG",
+                 "_HIDE_KSU_SUSFS_SYMBOLS", "_SPOOF_CMDLINE_OR_BOOTCONFIG", "_OPEN_REDIRECT",
+                 "_SUS_MAP", "_PRIORITY_UID_FILTER")
+lines = ["# Generated by ci/bakasu-prepare.py"]
+if variant == "bakasu":
+    lines += ["CONFIG_KSU=y", "CONFIG_KALLSYMS=y", "CONFIG_KALLSYMS_ALL=y"]
+if susfs:
+    lines += [f"CONFIG_KSU_SUSFS{name}=y" for name in SUSFS_OPTIONS]
+elif variant != "rootless":
+    lines.append("# CONFIG_KSU_SUSFS is not set")
+    if variant == "bakasu":
+        lines.append("CONFIG_KSU_TRACEPOINT_HOOK=y")
+if nomount:
+    lines.append("CONFIG_NOMOUNT=y")
+if clang == "llvm":
+    # A newer compiler brings new warnings; do not stop the build on them.
+    lines.append("# CONFIG_WERROR is not set")
+(repo / "config/kernels/options.fragment").write_text("\n".join(lines) + "\n")
 
 BUILD = "ci/marble-build.py"
 edit(BUILD, '"CONFIG_KSU=y" if nova else', '"CONFIG_KSU=y" if nova or bakasu else')
@@ -56,26 +120,36 @@ edit(BUILD, 'nova = os.environ["VARIANT"] == "nova"\n',
      'nova = os.environ["VARIANT"] == "nova"\n    bakasu = os.environ["VARIANT"] == "bakasu"\n')
 edit(BUILD, "(not nova and line.startswith((", "(not nova and not bakasu and line.startswith((")
 edit(BUILD, 'not nova and line.startswith("CONFIG_")', 'not nova and not bakasu and line.startswith("CONFIG_")')
+if not susfs:
+    edit(BUILD, "        if required_nova - actual:\n",
+         '        required_nova = {n for n in required_nova if "SUSFS" not in n}\n'
+         "        if required_nova - actual:\n")
+options = (("CONFIG_KSU_SUSFS=y", susfs), ("CONFIG_NOMOUNT=y", nomount))
+want = sorted(name for name, on in options if on)
+unwanted = sorted(name for name, on in options if not on)
 edit(BUILD, "    for line in actual:\n        if (not nova",
-     '    if bakasu:\n'
-     '        want = {"CONFIG_KSU_SUSFS=y", "CONFIG_NOMOUNT=y"}\n'
-     '        if want - actual:\n'
-     '            raise ValueError(sorted(want - actual))\n'
+     f"    want, unwanted = set({want}), set({unwanted})\n"
+     "    if want - actual or unwanted & actual:\n"
+     "        raise ValueError((sorted(want - actual), sorted(unwanted & actual)))\n"
      "    for line in actual:\n        if (not nova")
 
 VERIFY = "ci/marble-verify.py"
 edit(VERIFY, 'else:\n    if b"v3.0.0-5a3ec414@builtin-new"',
      'elif os.environ["VARIANT"] == "rootless":\n    if b"v3.0.0-5a3ec414@builtin-new"')
+if not susfs:
+    edit(VERIFY, '"susfs_init", ', "")
 
-shutil.copyfile(repo / "config/kernels/nova.config", repo / "config/kernels/bakasu.config")
+if variant == "bakasu":
+    shutil.copyfile(repo / "config/kernels/nova.config", repo / "config/kernels/bakasu.config")
+
 # Custom kernel release. Every place that pins the old name must change together.
 OLD_RELEASE = "6.6.165-4k-marble-r1"
 NEW_RELEASE = "6.6.165-Rebuild-By-Yudharn"
 
-edit("config/kernels/bakasu.config", 'CONFIG_LOCALVERSION="-4k-marble-r1"',
+edit(f"config/kernels/{variant}.config", 'CONFIG_LOCALVERSION="-4k-marble-r1"',
      'CONFIG_LOCALVERSION="-Rebuild-By-Yudharn"')
 edit("config/upstream-lock.json", f'"kernel_release": "{OLD_RELEASE}"',
      f'"kernel_release": "{NEW_RELEASE}"')
 edit("ci/marble_kmi.py", f'EXPECTED = "{OLD_RELEASE} ', f'EXPECTED = "{NEW_RELEASE} ')
 
-print("bakasu variant ready")
+print(f"ready: variant={variant} susfs={susfs} nomount={nomount} clang={clang}")

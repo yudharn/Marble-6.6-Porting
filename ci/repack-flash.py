@@ -9,12 +9,13 @@ Base: Marble-6.6.165-Marble-Universal-Ports-Skyward (AMD178B kernel port).
 import hashlib
 import io
 import json
+import os
 from pathlib import Path
 import sys
 import zipfile
 
 SLOT = "nova"
-LABEL = "BakaSU SUSFS NoMount"
+LABEL = os.environ.get("KERNEL_LABEL", "BakaSU SUSFS NoMount")
 COMPONENTS = f"payload/{SLOT}/components.zip"
 LAYOUT = f"payload/{SLOT}/module-layout.json"
 STAGE = "stage/stage.py"
